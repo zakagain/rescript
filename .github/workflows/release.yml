@@ -18,6 +18,10 @@ jobs:
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
       SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+      # Aliases so the steps below can test, via env, whether signing secrets
+      # exist (the `secrets` context is not usable directly in `if:`).
+      SIGNING_CERT: ${{ secrets.CSC_LINK }}
+      APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY }}
     strategy:
       fail-fast: false
       matrix:
@@ -43,17 +47,26 @@ jobs:
           npm run typecheck:electron
 
       # macOS: decode the App Store Connect API key used for notarization.
+      # Skipped when the signing secrets are not configured (e.g. on a fork).
       - name: Setup Apple API key
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-latest' && env.SIGNING_CERT != '' && env.APPLE_API_KEY_BASE64 != ''
         run: |
           mkdir -p "$RUNNER_TEMP/private_keys"
-          echo "${{ secrets.APPLE_API_KEY }}" | base64 --decode > "$RUNNER_TEMP/private_keys/AuthKey_${{ secrets.APPLE_API_KEY_ID }}.p8"
-          chmod 600 "$RUNNER_TEMP/private_keys/AuthKey_${{ secrets.APPLE_API_KEY_ID }}.p8"
+          echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8"
+          chmod 600 "$RUNNER_TEMP/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8"
 
       # macOS: build, sign (Developer ID), notarize, and publish to GitHub Releases.
-      - name: Build, sign & publish (macOS)
+      # Without an Apple signing certificate the app is built unsigned, with no
+      # notarization, so forks can still publish installers.
+      - name: Build & publish (macOS)
         if: matrix.os == 'macos-latest'
-        run: npm run release
+        run: |
+          if [ -n "$SIGNING_CERT" ] && [ -f "$RUNNER_TEMP/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8" ]; then
+            npm run release
+          else
+            echo "No Apple signing secrets: building unsigned macOS app without notarization."
+            CSC_IDENTITY_AUTO_DISCOVERY=false npm run release -- -c.mac.notarize=false
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -136,7 +149,7 @@ jobs:
           fi
           npx tsx scripts/generate-release-notes.ts "${ARGS[@]}" --out release-notes.md
           gh release edit "${{ github.ref_name }}" \
-            --repo wassgha/rescript \
+            --repo ${{ github.repository }} \
             --notes-file release-notes.md
 
       - name: Publish the draft release
@@ -144,5 +157,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release edit "${{ github.ref_name }}" \
-            --repo wassgha/rescript \
+            --repo ${{ github.repository }} \
             --draft=false --latest
