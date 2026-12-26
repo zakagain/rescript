@@ -8,6 +8,7 @@ import {
   ChevronLast,
   Eye,
   EyeOff,
+  ImagePlus,
   Merge,
   Pencil,
   RotateCcw,
@@ -34,11 +35,13 @@ import SpeakerLabel, {
   SelectionSpeakerPopover,
 } from "./SpeakerLabel";
 import {
+  formatTime,
   getActiveSceneBoundaries,
   getKeepRanges,
   isWordCutOut,
   mapSplitsToWords,
 } from "@/lib/edits";
+import { selectionTimeRange } from "@/lib/overlays";
 import { useTranscriptSelection } from "@/hooks/useTranscriptSelection";
 import { useTranscriptPlayheadFollow } from "@/hooks/useTranscriptPlayheadFollow";
 import { useWordAnchorFloating } from "@/hooks/useWordAnchorFloating";
@@ -137,6 +140,7 @@ export default function TranscriptPanel() {
   const importWords = useEditorStore((s) => s.importWords);
   const removeSceneBoundary = useEditorStore((s) => s.removeSceneBoundary);
   const selectedWordIds = useEditorStore((s) => s.selectedWordIds);
+  const draggingAssetId = useEditorStore((s) => s.draggingAssetId);
   const playing = useEditorStore((s) => s.playing);
   const activeWordId = useEditorStore((s) => findActiveWordId(s.words, s.currentTime));
 
@@ -186,6 +190,77 @@ export default function TranscriptPanel() {
     freezeSelectionRef,
   });
 
+  // Image library drags can drop onto the selected transcript words to create
+  // an overlay spanning their time range. Only selected (kept) words accept the
+  // drop; anything else leaves the drag unaccepted.
+  const [dropActive, setDropActiveState] = useState(false);
+  const dropActiveRef = useRef(false);
+  const selectionRange = useMemo(
+    () => selectionTimeRange(words, selectedWordIds, cuts, duration),
+    [words, selectedWordIds, cuts, duration]
+  );
+  const setDropActive = useCallback((active: boolean) => {
+    if (dropActiveRef.current === active) return;
+    dropActiveRef.current = active;
+    setDropActiveState(active);
+  }, []);
+  useEffect(() => {
+    if (draggingAssetId == null) setDropActive(false);
+  }, [draggingAssetId, setDropActive]);
+  const assetDropTargetOk = useCallback(
+    (target: EventTarget | null): boolean => {
+      if (selectionRange == null) return false;
+      const el = target instanceof Element ? target : null;
+      const wordEl = el?.closest<HTMLElement>("[data-wid]");
+      if (!wordEl) return false;
+      const id = Number(wordEl.dataset.wid);
+      if (!Number.isFinite(id)) return false;
+      const s = useEditorStore.getState();
+      return (
+        s.draggingAssetId != null &&
+        s.mediaKind === "video" &&
+        s.selectedWordIds.includes(id)
+      );
+    },
+    [selectionRange]
+  );
+  const handleTranscriptDragOver = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (useEditorStore.getState().draggingAssetId == null) return;
+      if (!assetDropTargetOk(e.target)) {
+        setDropActive(false);
+        return;
+      }
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setDropActive(true);
+    },
+    [assetDropTargetOk, setDropActive]
+  );
+  const handleTranscriptDragLeave = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+        setDropActive(false);
+      }
+    },
+    [setDropActive]
+  );
+  const handleTranscriptDrop = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      const s = useEditorStore.getState();
+      if (s.draggingAssetId == null) return;
+      const valid = assetDropTargetOk(e.target);
+      setDropActive(false);
+      if (!valid) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const assetId = s.draggingAssetId;
+      s.setDraggingAsset(null);
+      s.createOverlayFromSelection(assetId, s.selectedWordIds);
+    },
+    [assetDropTargetOk, setDropActive]
+  );
+
   const {
     showFollowControl,
     followDirection,
@@ -207,7 +282,13 @@ export default function TranscriptPanel() {
     [handleWordClick, resumeFollowPlayhead]
   );
 
-  const toolbarOpen = !!(selection && !correcting && !assigningSpeaker);
+  // While dragging a library image, the drop hint replaces the selection toolbar.
+  const toolbarOpen = !!(
+    selection &&
+    !correcting &&
+    !assigningSpeaker &&
+    draggingAssetId == null
+  );
   const { setFloating: setToolbarFloating, floatingStyles: toolbarStyles } =
     useWordAnchorFloating({
       open: toolbarOpen,
@@ -221,6 +302,15 @@ export default function TranscriptPanel() {
     useWordAnchorFloating({
       open: !!correcting,
       wordIds: correcting?.ids,
+      containerRef,
+      placement: "top",
+      offsetMain: 12,
+    });
+
+  const { setFloating: setDropFloating, floatingStyles: dropStyles } =
+    useWordAnchorFloating({
+      open: dropActive && !!selectionRange,
+      wordIds: selectedWordIds,
       containerRef,
       placement: "top",
       offsetMain: 12,
@@ -559,7 +649,21 @@ export default function TranscriptPanel() {
           )}
 
           {status === "ready" && (
-            <div className="transcript-words selection:bg-transparent">
+            <div
+              className="transcript-words selection:bg-transparent"
+              data-asset-drag={
+                draggingAssetId != null
+                  ? dropActive
+                    ? "over"
+                    : selectionRange
+                      ? "armed"
+                      : undefined
+                  : undefined
+              }
+              onDragOver={handleTranscriptDragOver}
+              onDragLeave={handleTranscriptDragLeave}
+              onDrop={handleTranscriptDrop}
+            >
               {turns.map((turn) => {
                 const visible = showDeleted
                   ? turn.words
@@ -635,6 +739,22 @@ export default function TranscriptPanel() {
                   {t("transcript.correct")}
                 </button>
                 <SelectionSpeakerButton onClick={openSpeakerAssign} />
+              </div>
+            </FloatingPortal>
+          )}
+
+          {dropActive && selectionRange && (
+            <FloatingPortal>
+              <div
+                ref={setDropFloating}
+                data-transcript-drop-hint
+                style={dropStyles}
+                className="pointer-events-none z-50 flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-lg shadow-indigo-900/20"
+              >
+                <ImagePlus size={13} />
+                {t("overlay.dropHintRange", {
+                  range: `${formatTime(selectionRange.start)} – ${formatTime(selectionRange.end)}`,
+                })}
               </div>
             </FloatingPortal>
           )}
