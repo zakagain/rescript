@@ -465,7 +465,23 @@ export default function ExportDialog() {
     setError(null);
     try {
       const keeps = getKeepRanges(cuts, duration);
-      const videoEl = useEditorStore.getState().videoEl;
+      const live = useEditorStore.getState();
+      const assetsById = new Map(live.assets.map((asset) => [asset.id, asset]));
+      const overlays = live.overlays.flatMap((overlay) => {
+        const asset = assetsById.get(overlay.assetId);
+        return asset
+          ? [
+              {
+                name: asset.name,
+                width: asset.width,
+                height: asset.height,
+                start: overlay.start,
+                end: overlay.end,
+              },
+            ]
+          : [];
+      });
+      const videoEl = live.videoEl;
       const width =
         videoEl && "videoWidth" in videoEl
           ? (videoEl as HTMLVideoElement).videoWidth || 1920
@@ -485,6 +501,7 @@ export default function ExportDialog() {
         width,
         height,
         sourceFrameRate,
+        overlays,
       });
       trackEvent("export_completed", { kind: "timeline", format: timelineFormat });
     } catch (err) {

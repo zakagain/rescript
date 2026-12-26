@@ -42,6 +42,7 @@ import {
   mapSplitsToWords,
 } from "@/lib/edits";
 import { selectionTimeRange } from "@/lib/overlays";
+import { decodeImageFile } from "@/lib/imageAssets";
 import { useTranscriptSelection } from "@/hooks/useTranscriptSelection";
 import { useTranscriptPlayheadFollow } from "@/hooks/useTranscriptPlayheadFollow";
 import { useWordAnchorFloating } from "@/hooks/useWordAnchorFloating";
@@ -50,6 +51,10 @@ import { findActiveWordId, groupWordsBySpeaker } from "@/lib/transcript";
 import { isTypingTarget } from "@/lib/keyboard";
 import { useI18n } from "./I18nProvider";
 import { localizeRuntimeMessage } from "@/lib/i18n";
+
+function hasDraggedFiles(e: React.DragEvent): boolean {
+  return Array.from(e.dataTransfer.types).includes("Files");
+}
 
 const WordSpan = memo(function WordSpan({
   word,
@@ -190,11 +195,13 @@ export default function TranscriptPanel() {
     freezeSelectionRef,
   });
 
-  // Image library drags can drop onto the selected transcript words to create
-  // an overlay spanning their time range. Only selected (kept) words accept the
-  // drop; anything else leaves the drag unaccepted.
+  // Image overlays are created by dropping onto the selected transcript words:
+  // either a library image dragged from the Media panel, or image files dragged
+  // in from Finder / Explorer. Only selected words accept the drop; anything
+  // else leaves the drag unaccepted.
   const [dropActive, setDropActiveState] = useState(false);
   const dropActiveRef = useRef(false);
+  const [fileDragArmed, setFileDragArmed] = useState(false);
   const selectionRange = useMemo(
     () => selectionTimeRange(words, selectedWordIds, cuts, duration),
     [words, selectedWordIds, cuts, duration]
@@ -207,7 +214,21 @@ export default function TranscriptPanel() {
   useEffect(() => {
     if (draggingAssetId == null) setDropActive(false);
   }, [draggingAssetId, setDropActive]);
-  const assetDropTargetOk = useCallback(
+  // A cancelled OS drag (Esc, or a drop outside the window) may never send
+  // dragleave here; clear the drag highlight on any drag end or drop.
+  useEffect(() => {
+    const reset = () => {
+      setDropActive(false);
+      setFileDragArmed(false);
+    };
+    window.addEventListener("dragend", reset);
+    window.addEventListener("drop", reset);
+    return () => {
+      window.removeEventListener("dragend", reset);
+      window.removeEventListener("drop", reset);
+    };
+  }, [setDropActive]);
+  const selectedWordTargetOk = useCallback(
     (target: EventTarget | null): boolean => {
       if (selectionRange == null) return false;
       const el = target instanceof Element ? target : null;
@@ -216,18 +237,64 @@ export default function TranscriptPanel() {
       const id = Number(wordEl.dataset.wid);
       if (!Number.isFinite(id)) return false;
       const s = useEditorStore.getState();
-      return (
-        s.draggingAssetId != null &&
-        s.mediaKind === "video" &&
-        s.selectedWordIds.includes(id)
-      );
+      return s.mediaKind === "video" && s.selectedWordIds.includes(id);
     },
     [selectionRange]
   );
+  const addDroppedImageFiles = useCallback(
+    async (files: File[], wordIds: number[]) => {
+      if (files.length === 0 || wordIds.length === 0) return;
+      const projectFile = useEditorStore.getState().videoFile;
+      let firstAssetId: number | null = null;
+      let rejected = false;
+      for (const file of files) {
+        const decoded = await decodeImageFile(file);
+        // Decoding is async: a project switch must not receive the image.
+        if (useEditorStore.getState().videoFile !== projectFile) return;
+        if (!decoded) {
+          rejected = true;
+          continue;
+        }
+        const id = useEditorStore.getState().addAsset({
+          name: decoded.name,
+          mime: decoded.mime,
+          width: decoded.width,
+          height: decoded.height,
+          blob: decoded.blob,
+        });
+        if (firstAssetId == null) firstAssetId = id;
+      }
+      if (firstAssetId != null) {
+        // Every valid image joins the Media library; the first one becomes the
+        // overlay for the dropped selection (use Replace to swap it).
+        useEditorStore.getState().createOverlayFromSelection(firstAssetId, wordIds);
+      } else if (rejected) {
+        alert(t("media.invalid"));
+      }
+    },
+    [t]
+  );
   const handleTranscriptDragOver = useCallback(
     (e: React.DragEvent<HTMLDivElement>) => {
-      if (useEditorStore.getState().draggingAssetId == null) return;
-      if (!assetDropTargetOk(e.target)) {
+      const s = useEditorStore.getState();
+      if (s.draggingAssetId != null) {
+        if (!selectedWordTargetOk(e.target)) {
+          setDropActive(false);
+          return;
+        }
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        setDropActive(true);
+        return;
+      }
+      if (!hasDraggedFiles(e)) return;
+      if (selectionRange == null || s.mediaKind !== "video") {
+        setFileDragArmed(false);
+        setDropActive(false);
+        return;
+      }
+      setFileDragArmed(true);
+      if (!selectedWordTargetOk(e.target)) {
         setDropActive(false);
         return;
       }
@@ -235,12 +302,13 @@ export default function TranscriptPanel() {
       e.dataTransfer.dropEffect = "copy";
       setDropActive(true);
     },
-    [assetDropTargetOk, setDropActive]
+    [selectedWordTargetOk, selectionRange, setDropActive]
   );
   const handleTranscriptDragLeave = useCallback(
     (e: React.DragEvent<HTMLDivElement>) => {
       if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
         setDropActive(false);
+        setFileDragArmed(false);
       }
     },
     [setDropActive]
@@ -248,17 +316,26 @@ export default function TranscriptPanel() {
   const handleTranscriptDrop = useCallback(
     (e: React.DragEvent<HTMLDivElement>) => {
       const s = useEditorStore.getState();
-      if (s.draggingAssetId == null) return;
-      const valid = assetDropTargetOk(e.target);
+      const valid = selectedWordTargetOk(e.target);
       setDropActive(false);
-      if (!valid) return;
+      setFileDragArmed(false);
+      if (s.draggingAssetId != null) {
+        if (!valid) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const assetId = s.draggingAssetId;
+        s.setDraggingAsset(null);
+        s.createOverlayFromSelection(assetId, s.selectedWordIds);
+        return;
+      }
+      if (!hasDraggedFiles(e) || !valid) return;
       e.preventDefault();
       e.stopPropagation();
-      const assetId = s.draggingAssetId;
-      s.setDraggingAsset(null);
-      s.createOverlayFromSelection(assetId, s.selectedWordIds);
+      const wordIds = [...s.selectedWordIds];
+      const files = Array.from(e.dataTransfer.files);
+      void addDroppedImageFiles(files, wordIds);
     },
-    [assetDropTargetOk, setDropActive]
+    [addDroppedImageFiles, selectedWordTargetOk, setDropActive]
   );
 
   const {
@@ -287,7 +364,8 @@ export default function TranscriptPanel() {
     selection &&
     !correcting &&
     !assigningSpeaker &&
-    draggingAssetId == null
+    draggingAssetId == null &&
+    !fileDragArmed
   );
   const { setFloating: setToolbarFloating, floatingStyles: toolbarStyles } =
     useWordAnchorFloating({
@@ -522,6 +600,15 @@ export default function TranscriptPanel() {
     return () => document.removeEventListener("keydown", handler);
   }, [status, words.length]);
 
+  const assetDragState: "armed" | "over" | undefined =
+    selectionRange == null
+      ? undefined
+      : dropActive
+        ? "over"
+        : draggingAssetId != null || fileDragArmed
+          ? "armed"
+          : undefined;
+
   const busy = status === "preparing" || status === "transcribing";
 
   return (
@@ -651,15 +738,7 @@ export default function TranscriptPanel() {
           {status === "ready" && (
             <div
               className="transcript-words selection:bg-transparent"
-              data-asset-drag={
-                draggingAssetId != null
-                  ? dropActive
-                    ? "over"
-                    : selectionRange
-                      ? "armed"
-                      : undefined
-                  : undefined
-              }
+              data-asset-drag={assetDragState}
               onDragOver={handleTranscriptDragOver}
               onDragLeave={handleTranscriptDragLeave}
               onDrop={handleTranscriptDrop}
